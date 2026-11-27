@@ -1107,6 +1107,8 @@ bool VectorCombine::foldBitcastShuffle(Instruction &I) {
 
   unsigned DestEltSize = DestTy->getScalarSizeInBits();
   unsigned SrcEltSize = SrcTy->getScalarSizeInBits();
+  if (!DestEltSize || !SrcEltSize) // Pointer elements have no size.
+    return false;
   if (SrcTy->getPrimitiveSizeInBits() % DestEltSize != 0)
     return false;
 
