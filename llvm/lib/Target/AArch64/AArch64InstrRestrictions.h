@@ -31,10 +31,11 @@
 //
 // An instruction is named either by its assembly mnemonic (case-insensitive,
 // e.g. "ldp", which matches every LDP variant) or by its exact LLVM opcode
-// name (e.g. "LDPXi"). "*" matches every instruction. Assembler aliases such
-// as "mov", "cmp" or "lsl" are not matched: name the underlying instruction
-// ("orr"/"add"/"movz", "subs", "ubfm") instead. Likewise, the scalar "mul" is
-// an alias of "madd"; "mul" itself names the Advanced SIMD vector multiply.
+// name (e.g. "LDPXi"). "*" matches every instruction. A name can also be an
+// assembler alias such as "mov", "cmp", "lsl", "mul" or "cset": it then
+// matches every instruction that is printed as that alias (e.g. "cmp" matches
+// "subs xzr, ..." but not "subs x0, ..."). Forbidding the underlying
+// instruction ("subs") forbids its aliases as well.
 //
 // Forbidding a register also forbids every register that overlaps it, so
 // "x18" covers "w18" as well, and "q0" covers "d0", "s0", etc.
@@ -42,17 +43,27 @@
 // See AArch64InstrRestrictions::getCheckedImmediates for which immediate
 // operand value a restriction is compared against.
 //
-// The restrictions are enforced in four places:
-//  * instruction selection lowers forbidden integer divisions to libcalls,
-//  * registers forbidden for every instruction ("*") are reserved, so the
-//    register allocator never uses them,
-//  * AArch64InstrRestrictionsPass rewrites late machine code to avoid
-//    forbidden instructions, immediates and registers where it knows how,
-//  * the AsmPrinter checks every emitted instruction and reports an error for
-//    anything that is still not allowed, so a violation is never emitted
-//    silently.
+// The restrictions are enforced in these places:
+//  * Instruction selection lowers operations whose instructions are all
+//    forbidden (integer division and multiplication, scalar floating point
+//    arithmetic) to runtime library calls or other operations. GlobalISel and
+//    FastISel leave such functions to SelectionDAG.
+//  * Registers forbidden for every instruction ("*") are reserved, so the
+//    register allocator never uses them.
+//  * AArch64InstrRewriter rewrites any instruction that violates a
+//    restriction into an equivalent sequence of allowed instructions, using
+//    a catalog of equivalences and a search over combinations of them. It is
+//    used by AArch64InstrRestrictionsPass (late machine code), by the
+//    AsmPrinter (for the instructions it emits itself, branches and calls
+//    after branch relaxation, and the instructions of inline assembly).
+//  * The AsmPrinter checks every emitted instruction, including those of
+//    inline assembly, and reports an error for anything that could not be
+//    rewritten, so a violation is never emitted silently.
 //
-// Inline assembly is emitted as written and is not checked.
+// Some instructions have no equivalent at all (for example "svc", "rbit",
+// or a return when branch target enforcement is in effect), and the
+// catalog does not cover SVE/SME instructions or most Advanced SIMD
+// arithmetic; instructions of raw ".inst" directives are not checked.
 //
 //===----------------------------------------------------------------------===//
 
@@ -62,6 +73,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/MC/MCRegister.h"
 #include "llvm/Support/Error.h"
@@ -71,11 +83,12 @@
 
 namespace llvm {
 
+class AArch64InstPrinter;
 class MCAsmInfo;
 class MCInst;
 class MCInstrInfo;
 class MCRegisterInfo;
-class MachineInstr;
+class MCSubtargetInfo;
 
 class AArch64InstrRestrictions {
 public:
@@ -156,11 +169,23 @@ public:
   bool check(unsigned Opcode, ArrayRef<Operand> Ops,
              SmallVectorImpl<Violation> *Violations = nullptr) const;
 
-  /// Convenience overloads of check().
-  bool check(const MCInst &Inst,
+  /// Check an MCInst. When \p STI is given, restrictions on assembler aliases
+  /// (e.g. "mov", "cmp", "lsl") are checked against the printed form of the
+  /// instruction too.
+  bool check(const MCInst &Inst, const MCSubtargetInfo *STI,
              SmallVectorImpl<Violation> *Violations = nullptr) const;
-  bool check(const MachineInstr &MI,
-             SmallVectorImpl<Violation> *Violations = nullptr) const;
+
+  /// Returns true if any restriction names an assembler alias, i.e. checking
+  /// an instruction requires printing it.
+  bool hasAliasRestrictions() const { return !AliasRules.empty(); }
+
+  /// Returns the mnemonic \p Inst is printed with, which is an alias's
+  /// mnemonic if the instruction is printed as an alias.
+  std::string getPrintedMnemonic(const MCInst &Inst,
+                                 const MCSubtargetInfo &STI) const;
+
+  /// Returns the names of the assembler aliases restrictions may refer to.
+  static ArrayRef<const char *> getKnownAliases();
 
   /// Returns a human readable description of \p V for instruction \p Opcode.
   std::string describe(unsigned Opcode, const Violation &V) const;
@@ -181,9 +206,8 @@ public:
   getCheckedImmediates(unsigned Opcode, ArrayRef<Operand> Ops,
                        const MCInstrInfo &MII);
 
-  /// Build the operand view of an MCInst / MachineInstr.
+  /// Build the operand view of an MCInst.
   static OperandList getOperands(const MCInst &Inst);
-  static OperandList getOperands(const MachineInstr &MI);
 
   /// Returns the assembly mnemonic of \p Opcode, or the opcode name if it has
   /// none.
@@ -216,6 +240,11 @@ private:
     return It == Rules.end() ? nullptr : &It->second;
   }
 
+  /// Check \p Ops against one set of rules.
+  void checkRules(const OpcodeRules &Rules, unsigned Opcode,
+                  ArrayRef<Operand> Ops, ArrayRef<CheckedImm> Semantic,
+                  SmallVectorImpl<Violation> &Violations) const;
+
   std::string Path;
   const MCInstrInfo &MII;
   const MCRegisterInfo &MRI;
@@ -226,6 +255,10 @@ private:
   DenseMap<unsigned, OpcodeRules> Rules;
   /// Rules that apply to every instruction ("*").
   OpcodeRules Wildcard;
+  /// Rules for instructions printed as an assembler alias, by alias mnemonic.
+  StringMap<OpcodeRules> AliasRules;
+  /// Prints instructions to find the alias they are printed as.
+  std::unique_ptr<AArch64InstPrinter> Printer;
 };
 
 } // end namespace llvm

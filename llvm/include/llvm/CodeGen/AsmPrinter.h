@@ -1008,7 +1008,9 @@ private:
   /// This method emits prefix-like data before the current function.
   void emitFunctionPrefix(ArrayRef<const Constant *> Prefix);
 
-  /// Emit a blob of inline asm to the output streamer.
+protected:
+  /// Emit a blob of inline asm to the output streamer. Targets may override
+  /// this, e.g. to observe the instructions the inline asm consists of.
   virtual void
   emitInlineAsm(StringRef Str, const MCSubtargetInfo &STI,
                 const MCTargetOptions &MCOptions,
@@ -1016,6 +1018,7 @@ private:
                 InlineAsm::AsmDialect AsmDialect = InlineAsm::AD_ATT,
                 const MachineInstr *MI = nullptr);
 
+private:
   /// This method formats and emits the specified machine instruction that is an
   /// inline asm.
   void emitInlineAsm(const MachineInstr *MI);

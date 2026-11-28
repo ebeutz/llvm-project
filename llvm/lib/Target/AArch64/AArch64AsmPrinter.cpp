@@ -13,8 +13,10 @@
 
 #include "AArch64AsmPrinter.h"
 #include "AArch64.h"
+#include "AArch64InstrRewriter.h"
 #include "AArch64MCInstLower.h"
 #include "AArch64MachineFunctionInfo.h"
+#include "AArch64MachineRewriteContext.h"
 #include "AArch64RegisterInfo.h"
 #include "AArch64Subtarget.h"
 #include "AArch64TargetMachine.h"
@@ -30,6 +32,8 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -109,10 +113,30 @@ class AArch64AsmPrinter : public AsmPrinter {
   const MachineInstr *CurrentMI = nullptr;
   /// Used to print instructions in instruction restriction diagnostics.
   std::unique_ptr<MCInstPrinter> RestrictionsInstPrinter;
+  /// Rewrites instructions that violate the user's instruction restrictions,
+  /// for the subtarget RewriterSTI.
+  std::unique_ptr<AArch64InstrRewriter> Rewriter;
+  const MCSubtargetInfo *RewriterSTI = nullptr;
 
-  /// Report an error if \p Inst is not allowed by the user's instruction
-  /// restrictions.
-  void checkInstrRestrictions(const MCInst &Inst);
+  const AArch64InstrRestrictions *getInstrRestrictions() const {
+    return static_cast<const AArch64TargetMachine &>(TM).getInstrRestrictions();
+  }
+
+  /// If \p Inst violates the user's instruction restrictions, rewrite it into
+  /// allowed instructions and emit those to \p S. Returns false, with
+  /// \p Error describing the violations, if it cannot be rewritten.
+  bool emitRewritten(MCStreamer &S, const MCInst &Inst,
+                     const MCSubtargetInfo &SubInfo,
+                     AArch64InstrRewriter::Context &Ctx, std::string &Error);
+
+  /// A description of how \p Inst violates the restrictions.
+  std::string describeViolations(const MCInst &Inst,
+                                 const MCSubtargetInfo &SubInfo);
+
+  /// Handle an instruction that violates the restrictions, emitted for
+  /// CurrentMI (if any) by the AsmPrinter itself. Returns true if it was
+  /// rewritten and emitted.
+  bool emitRestricted(MCStreamer &S, const MCInst &Inst);
 
 public:
   static char ID;
@@ -308,6 +332,12 @@ public:
   }
 
   void emitInstruction(const MachineInstr *MI) override;
+
+  void emitInlineAsm(StringRef Str, const MCSubtargetInfo &STI,
+                     const MCTargetOptions &MCOptions,
+                     const MDNode *LocMDNode = nullptr,
+                     InlineAsm::AsmDialect AsmDialect = InlineAsm::AD_ATT,
+                     const MachineInstr *MI = nullptr) override;
 
   void emitFunctionHeaderComment() override;
 
@@ -3463,15 +3493,12 @@ void AArch64AsmPrinter::emitAtomicFetchHintPseudoExpansion(
 // instructions) auto-generated.
 #include "AArch64GenMCPseudoLowering.inc"
 
-void AArch64AsmPrinter::checkInstrRestrictions(const MCInst &Inst) {
-  const AArch64InstrRestrictions *R =
-      static_cast<const AArch64TargetMachine &>(TM).getInstrRestrictions();
-  if (!R)
-    return;
+std::string
+AArch64AsmPrinter::describeViolations(const MCInst &Inst,
+                                      const MCSubtargetInfo &SubInfo) {
+  const AArch64InstrRestrictions *R = getInstrRestrictions();
   SmallVector<AArch64InstrRestrictions::Violation, 2> Violations;
-  if (R->check(Inst, &Violations))
-    return;
-
+  R->check(Inst, &SubInfo, &Violations);
   if (!RestrictionsInstPrinter)
     RestrictionsInstPrinter.reset(TM.getTarget().createMCInstPrinter(
         TM.getTargetTriple(), /*SyntaxVariant=*/0, MAI, *TM.getMCInstrInfo(),
@@ -3479,26 +3506,212 @@ void AArch64AsmPrinter::checkInstrRestrictions(const MCInst &Inst) {
   std::string InstText;
   if (RestrictionsInstPrinter) {
     raw_string_ostream OS(InstText);
-    RestrictionsInstPrinter->printInst(&Inst, /*Address=*/0, "", *STI, OS);
+    RestrictionsInstPrinter->printInst(&Inst, /*Address=*/0, "", SubInfo, OS);
   }
   StringRef Text = StringRef(InstText).trim();
-
-  for (const AArch64InstrRestrictions::Violation &V : Violations) {
-    std::string Msg = R->describe(Inst.getOpcode(), V);
-    if (!Text.empty())
-      Msg = "cannot avoid emitting '" + Text.str() + "': " + Msg;
-    if (CurrentMI && CurrentMI->getMF()) {
-      const Function &F = CurrentMI->getMF()->getFunction();
-      F.getContext().diagnose(
-          DiagnosticInfoUnsupported(F, Msg, CurrentMI->getDebugLoc()));
-    } else {
-      OutContext.reportError(SMLoc(), Msg);
-    }
+  std::string Msg;
+  if (!Text.empty())
+    Msg = "cannot avoid emitting '" + Text.str() + "': ";
+  for (auto [Idx, V] : enumerate(Violations)) {
+    if (Idx)
+      Msg += "; ";
+    Msg += R->describe(Inst.getOpcode(), V);
   }
+  return Msg;
+}
+
+bool AArch64AsmPrinter::emitRewritten(MCStreamer &S, const MCInst &Inst,
+                                      const MCSubtargetInfo &SubInfo,
+                                      AArch64InstrRewriter::Context &Ctx,
+                                      std::string &Error) {
+  if (!Rewriter || RewriterSTI != &SubInfo) {
+    Rewriter = std::make_unique<AArch64InstrRewriter>(
+        *getInstrRestrictions(), *TM.getMCInstrInfo(), TM.getMCRegisterInfo(),
+        SubInfo);
+    RewriterSTI = &SubInfo;
+  }
+  AArch64InstrRewriter::Sequence Seq;
+  if (!Rewriter->rewrite(Inst, Ctx, Seq)) {
+    Error = describeViolations(Inst, SubInfo);
+    return false;
+  }
+  for (const AArch64InstrRewriter::Item &It : Seq) {
+    if (It.isLabel())
+      S.emitLabel(It.Label);
+    else
+      S.emitInstruction(It.Inst, SubInfo);
+  }
+  return true;
+}
+
+namespace {
+/// A rewrite context without a MachineInstr: no scratch registers, but
+/// labels may be created.
+struct LabelOnlyContext : AArch64InstrRewriter::Context {
+  explicit LabelOnlyContext(MCContext &C) { Ctx = &C; }
+  MCSymbol *createLabel() override { return Ctx->createTempSymbol(); }
+};
+
+/// Whether the expansion of \p MI relies on the exact size of the code it
+/// emits (e.g. patchable sleds and stack maps).
+bool isSizeSensitive(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case TargetOpcode::PATCHABLE_FUNCTION_ENTER:
+  case TargetOpcode::PATCHABLE_FUNCTION_EXIT:
+  case TargetOpcode::PATCHABLE_TAIL_CALL:
+  case TargetOpcode::PATCHABLE_EVENT_CALL:
+  case TargetOpcode::PATCHABLE_TYPED_EVENT_CALL:
+  case TargetOpcode::PATCHABLE_OP:
+  case TargetOpcode::STACKMAP:
+  case TargetOpcode::PATCHPOINT:
+  case TargetOpcode::STATEPOINT:
+  case TargetOpcode::FAULTING_OP:
+    return true;
+  default:
+    return false;
+  }
+}
+} // end anonymous namespace
+
+bool AArch64AsmPrinter::emitRestricted(MCStreamer &S, const MCInst &Inst) {
+  const MCSubtargetInfo &SubInfo =
+      STI ? static_cast<const MCSubtargetInfo &>(*STI)
+          : TM.getMCSubtargetInfo();
+  std::string Error;
+  bool Done;
+  if (CurrentMI && CurrentMI->getMF()) {
+    AArch64MachineRewriteContext Ctx(*CurrentMI);
+    Ctx.enableLabels(OutContext);
+    Ctx.AllowSizeChange = !isSizeSensitive(*CurrentMI);
+    if (CurrentMI->getOpcode() != Inst.getOpcode()) {
+      // Part of the expansion of a pseudo instruction: the expansion's own
+      // instructions may use the flags and the intra-procedure-call
+      // registers.
+      Ctx.NeededFlags = AArch64InstrRewriter::AllFlags;
+      Ctx.AccessesAligned = false;
+      // (At a tail call, the intra-procedure-call registers are free.)
+      if (!AArch64InstrInfo::isTailCallReturnInst(*CurrentMI))
+        for (MCRegister Reg : {AArch64::X16, AArch64::X17})
+          Ctx.avoid(Reg);
+      Ctx.avoid(AArch64::LR);
+    }
+    Done = emitRewritten(S, Inst, SubInfo, Ctx, Error);
+  } else {
+    LabelOnlyContext Ctx(OutContext);
+    Done = emitRewritten(S, Inst, SubInfo, Ctx, Error);
+  }
+  if (Done)
+    return true;
+  if (CurrentMI && CurrentMI->getMF()) {
+    const Function &F = CurrentMI->getMF()->getFunction();
+    F.getContext().diagnose(
+        DiagnosticInfoUnsupported(F, Error, CurrentMI->getDebugLoc()));
+  } else {
+    OutContext.reportError(SMLoc(), Error);
+  }
+  return false;
+}
+
+/// The registers named in the text of an inline asm string.
+static SmallVector<MCRegister, 8>
+getRegistersNamedIn(StringRef Str, const MCRegisterInfo &MRI) {
+  static const StringMap<MCRegister> Names = [&] {
+    StringMap<MCRegister> M;
+    for (unsigned Reg = 1, E = MRI.getNumRegs(); Reg != E; ++Reg) {
+      StringRef Name = AArch64InstPrinter::getRegisterName(Reg);
+      if (!Name.empty())
+        M.try_emplace(Name.lower(), Reg);
+    }
+    for (unsigned I = 0; I != 32; ++I)
+      M.try_emplace("v" + utostr(I), M.lookup("q" + utostr(I)));
+    M.try_emplace("fp", AArch64::FP);
+    M.try_emplace("lr", AArch64::LR);
+    M.try_emplace("ip0", AArch64::X16);
+    M.try_emplace("ip1", AArch64::X17);
+    return M;
+  }();
+  SmallVector<MCRegister, 8> Regs;
+  std::string Lower = Str.lower();
+  StringRef Rest = Lower;
+  while (!Rest.empty()) {
+    Rest = Rest.drop_until([](char C) { return isAlnum(C); });
+    StringRef Tok = Rest.take_while([](char C) { return isAlnum(C); });
+    Rest = Rest.drop_front(Tok.size());
+    auto It = Names.find(Tok);
+    if (It != Names.end() && It->second)
+      Regs.push_back(It->second);
+  }
+  return Regs;
+}
+
+void AArch64AsmPrinter::emitInlineAsm(StringRef Str,
+                                      const MCSubtargetInfo &SubInfo,
+                                      const MCTargetOptions &MCOptions,
+                                      const MDNode *LocMDNode,
+                                      InlineAsm::AsmDialect Dialect,
+                                      const MachineInstr *MI) {
+  const AArch64InstrRestrictions *R = getInstrRestrictions();
+  auto *TS =
+      static_cast<AArch64TargetStreamer *>(OutStreamer->getTargetStreamer());
+  if (!R || !TS)
+    return AsmPrinter::emitInlineAsm(Str, SubInfo, MCOptions, LocMDNode,
+                                     Dialect, MI);
+
+  SmallVector<MCRegister, 8> Named =
+      getRegistersNamedIn(Str, TM.getMCRegisterInfo());
+  // Code that computes with the location counter (e.g. "b .+8") depends on
+  // the size of the instructions in between.
+  bool UsesLocation = false;
+  for (size_t Pos = Str.find('.'); Pos != StringRef::npos;
+       Pos = Str.find('.', Pos + 1)) {
+    StringRef After = Str.drop_front(Pos + 1).ltrim(" \t");
+    bool StartsName = Pos > 0 && (isAlnum(Str[Pos - 1]) || Str[Pos - 1] == '_');
+    if (!StartsName && (After.starts_with("+") || After.starts_with("-")))
+      UsesLocation = true;
+  }
+
+  TS->ParsedInstructionHook = [&](MCStreamer &Out, const MCInst &Inst,
+                                  const MCSubtargetInfo &ParsedSTI,
+                                  std::string &Error) {
+    if (R->check(Inst, &ParsedSTI)) {
+      Out.emitInstruction(Inst, ParsedSTI);
+      return true;
+    }
+    if (MI && MI->getMF()) {
+      AArch64MachineRewriteContext Ctx(*MI);
+      Ctx.enableLabels(OutContext);
+      // Later instructions of the inline asm may use the flags, and may use
+      // any register they name or that is an operand of the inline asm.
+      Ctx.NeededFlags = AArch64InstrRewriter::AllFlags;
+      Ctx.AllowSizeChange = !UsesLocation;
+      Ctx.AccessesAligned = false;
+      for (const MachineOperand &MO : MI->operands())
+        if (MO.isReg() && MO.getReg().isPhysical())
+          Ctx.avoid(MO.getReg());
+      for (MCRegister Reg : Named)
+        Ctx.avoid(Reg);
+      return emitRewritten(Out, Inst, ParsedSTI, Ctx, Error);
+    }
+    LabelOnlyContext Ctx(OutContext);
+    Ctx.AllowSizeChange = !UsesLocation;
+    return emitRewritten(Out, Inst, ParsedSTI, Ctx, Error);
+  };
+  AsmPrinter::emitInlineAsm(Str, SubInfo, MCOptions, LocMDNode, Dialect, MI);
+  TS->ParsedInstructionHook = nullptr;
 }
 
 void AArch64AsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst) {
-  checkInstrRestrictions(Inst);
+  if (const AArch64InstrRestrictions *R = getInstrRestrictions()) {
+    const MCSubtargetInfo &SubInfo =
+        STI ? static_cast<const MCSubtargetInfo &>(*STI)
+            : TM.getMCSubtargetInfo();
+    if (!R->check(Inst, &SubInfo) && emitRestricted(S, Inst)) {
+#ifndef NDEBUG
+      ++InstsEmitted;
+#endif
+      return;
+    }
+  }
   S.emitInstruction(Inst, *STI);
 #ifndef NDEBUG
   ++InstsEmitted;

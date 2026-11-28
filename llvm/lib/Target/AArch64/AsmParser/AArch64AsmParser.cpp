@@ -193,6 +193,10 @@ private:
 
   bool parseDirectiveTLSDescCall(SMLoc L, bool IsAuth);
 
+  /// Emit a parsed instruction, through the target streamer's
+  /// ParsedInstructionHook if there is one. Returns true on error.
+  bool emitParsedInstruction(MCInst &Inst, SMLoc Loc, MCStreamer &Out);
+
   bool parseDirectiveLOH(StringRef LOH, SMLoc L);
   bool parseDirectiveLtorg(SMLoc L);
 
@@ -6823,8 +6827,7 @@ bool AArch64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
       return true;
 
     Inst.setLoc(IDLoc);
-    Out.emitInstruction(Inst, getSTI());
-    return false;
+    return emitParsedInstruction(Inst, IDLoc, Out);
   }
   case Match_MissingFeature: {
     assert(MissingFeatures.any() && "Unknown missing feature!");
@@ -7458,6 +7461,19 @@ bool AArch64AsmParser::parseDirectiveInst(SMLoc Loc) {
 // parseDirectiveTLSDescCall:
 //   ::= .tlsdesccall symbol (if IsAuth is false)
 //   ::= .tlsauthdesccall symbol (if IsAuth is true)
+bool AArch64AsmParser::emitParsedInstruction(MCInst &Inst, SMLoc Loc,
+                                             MCStreamer &Out) {
+  auto *TS = static_cast<AArch64TargetStreamer *>(Out.getTargetStreamer());
+  if (TS && TS->ParsedInstructionHook) {
+    std::string Err;
+    if (!TS->ParsedInstructionHook(Out, Inst, getSTI(), Err))
+      return Error(Loc, Err);
+    return false;
+  }
+  Out.emitInstruction(Inst, getSTI());
+  return false;
+}
+
 bool AArch64AsmParser::parseDirectiveTLSDescCall(SMLoc L, bool IsAuth) {
   StringRef Name;
   if (check(getParser().parseIdentifier(Name), L, "expected symbol") ||
@@ -7474,8 +7490,7 @@ bool AArch64AsmParser::parseDirectiveTLSDescCall(SMLoc L, bool IsAuth) {
   Inst.setOpcode(IsAuth ? AArch64::TLSAUTHDESCCALL : AArch64::TLSDESCCALL);
   Inst.addOperand(MCOperand::createExpr(Expr));
 
-  getParser().getStreamer().emitInstruction(Inst, getSTI());
-  return false;
+  return emitParsedInstruction(Inst, L, getParser().getStreamer());
 }
 
 /// ::= .loh <lohName | lohId> label1, ..., labelN

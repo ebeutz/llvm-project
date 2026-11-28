@@ -693,21 +693,6 @@ AArch64TargetLowering::AArch64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UREM, MVT::i32, Expand);
   setOperationAction(ISD::UREM, MVT::i64, Expand);
 
-  // If the user's instruction restrictions forbid the integer division
-  // instructions, divide using runtime library calls instead.
-  if (const AArch64InstrRestrictions *R =
-          static_cast<const AArch64TargetMachine &>(TM)
-              .getInstrRestrictions()) {
-    if (R->isForbidden(AArch64::SDIVWr))
-      setOperationAction(ISD::SDIV, MVT::i32, LibCall);
-    if (R->isForbidden(AArch64::SDIVXr))
-      setOperationAction(ISD::SDIV, MVT::i64, LibCall);
-    if (R->isForbidden(AArch64::UDIVWr))
-      setOperationAction(ISD::UDIV, MVT::i32, LibCall);
-    if (R->isForbidden(AArch64::UDIVXr))
-      setOperationAction(ISD::UDIV, MVT::i64, LibCall);
-  }
-
   // Custom lower Add/Sub/Mul with overflow.
   setOperationAction(ISD::SADDO, MVT::i32, Custom);
   setOperationAction(ISD::SADDO, MVT::i64, Custom);
@@ -2334,6 +2319,70 @@ AArch64TargetLowering::AArch64TargetLowering(const TargetMachine &TM,
   // These are always legal regardless of SVE streaming-mode.
   setOperationAction(ISD::SCALAR_TO_VECTOR, MVT::v1f64, Legal);
   setOperationPromotedToType(ISD::STORE, MVT::v1f64, MVT::f64);
+
+  applyInstrRestrictions();
+}
+
+void AArch64TargetLowering::applyInstrRestrictions() {
+  const AArch64InstrRestrictions *R =
+      static_cast<const AArch64TargetMachine &>(getTargetMachine())
+          .getInstrRestrictions();
+  if (!R)
+    return;
+  auto AllForbidden = [&](std::initializer_list<unsigned> Opcs) {
+    return all_of(Opcs, [&](unsigned Opc) { return R->isForbidden(Opc); });
+  };
+  auto Set = [&](unsigned Op, MVT VT, LegalizeAction Action) {
+    setOperationAction(Op, VT, Action);
+    RestrictionsAffectISel = true;
+  };
+
+  // Operations whose instructions are forbidden, and that cannot be rewritten
+  // with other instructions after instruction selection, are lowered to
+  // runtime library calls (or expanded into other operations).
+  if (AllForbidden({AArch64::SDIVWr}))
+    Set(ISD::SDIV, MVT::i32, LibCall);
+  if (AllForbidden({AArch64::SDIVXr}))
+    Set(ISD::SDIV, MVT::i64, LibCall);
+  if (AllForbidden({AArch64::UDIVWr}))
+    Set(ISD::UDIV, MVT::i32, LibCall);
+  if (AllForbidden({AArch64::UDIVXr}))
+    Set(ISD::UDIV, MVT::i64, LibCall);
+  // A multiplication can be rewritten with the other multiply instructions,
+  // as long as some of them are allowed.
+  if (AllForbidden({AArch64::MADDWrrr, AArch64::SMADDLrrr, AArch64::UMADDLrrr}))
+    Set(ISD::MUL, MVT::i32, LibCall);
+  if (AllForbidden({AArch64::MADDXrrr, AArch64::UMADDLrrr}))
+    Set(ISD::MUL, MVT::i64, LibCall);
+  if (AllForbidden({AArch64::SMULHrr}))
+    Set(ISD::MULHS, MVT::i64, Expand);
+  if (AllForbidden({AArch64::UMULHrr}))
+    Set(ISD::MULHU, MVT::i64, Expand);
+
+  // Scalar floating point.
+  struct FPOp {
+    unsigned SOpc, DOpc;
+    ISD::NodeType Op;
+    LegalizeAction Action;
+  };
+  static const FPOp FPOps[] = {
+      {AArch64::FADDSrr, AArch64::FADDDrr, ISD::FADD, LibCall},
+      {AArch64::FSUBSrr, AArch64::FSUBDrr, ISD::FSUB, LibCall},
+      {AArch64::FMULSrr, AArch64::FMULDrr, ISD::FMUL, LibCall},
+      {AArch64::FDIVSrr, AArch64::FDIVDrr, ISD::FDIV, LibCall},
+      {AArch64::FSQRTSr, AArch64::FSQRTDr, ISD::FSQRT, LibCall},
+      {AArch64::FMADDSrrr, AArch64::FMADDDrrr, ISD::FMA, Expand},
+      {AArch64::FNEGSr, AArch64::FNEGDr, ISD::FNEG, Expand},
+      {AArch64::FABSSr, AArch64::FABSDr, ISD::FABS, Expand},
+      {AArch64::FMINNMSrr, AArch64::FMINNMDrr, ISD::FMINNUM, LibCall},
+      {AArch64::FMAXNMSrr, AArch64::FMAXNMDrr, ISD::FMAXNUM, LibCall},
+  };
+  for (const FPOp &F : FPOps) {
+    if (AllForbidden({F.SOpc}))
+      Set(F.Op, MVT::f32, F.Action);
+    if (AllForbidden({F.DOpc}))
+      Set(F.Op, MVT::f64, F.Action);
+  }
 }
 
 const AArch64TargetMachine &AArch64TargetLowering::getTM() const {
@@ -3224,15 +3273,11 @@ bool AArch64TargetLowering::allowsMisalignedMemoryAccesses(
 FastISel *AArch64TargetLowering::createFastISel(
     FunctionLoweringInfo &funcInfo, const TargetLibraryInfo *libInfo,
     const LibcallLoweringInfo *libcallLowering) const {
-  // FastISel selects divisions without consulting the operation actions, so
+  // FastISel selects operations without consulting the operation actions, so
   // leave everything to SelectionDAG if the user's instruction restrictions
-  // forbid any of the division instructions.
-  if (const AArch64InstrRestrictions *R =
-          static_cast<const AArch64TargetMachine &>(getTargetMachine())
-              .getInstrRestrictions())
-    if (R->isForbidden(AArch64::SDIVWr) || R->isForbidden(AArch64::SDIVXr) ||
-        R->isForbidden(AArch64::UDIVWr) || R->isForbidden(AArch64::UDIVXr))
-      return nullptr;
+  // changed any of them.
+  if (RestrictionsAffectISel)
+    return nullptr;
   return AArch64::createFastISel(funcInfo, libInfo, libcallLowering);
 }
 
@@ -34682,6 +34727,13 @@ bool AArch64TargetLowering::shouldLocalize(
 }
 
 bool AArch64TargetLowering::fallBackToDAGISel(const Instruction &Inst) const {
+  // Operations that the user's instruction restrictions turned into libcalls
+  // or expansions are handled by SelectionDAG. (GlobalISel's legalizer may
+  // also create them while lowering other operations, so leave everything
+  // to SelectionDAG.)
+  if (RestrictionsAffectISel)
+    return true;
+
   // Fallback for scalable vectors.
   // Note that with -aarch64-enable-gisel-sve, we allow scalable vector types
   // for all instructions, regardless of whether they are actually supported.

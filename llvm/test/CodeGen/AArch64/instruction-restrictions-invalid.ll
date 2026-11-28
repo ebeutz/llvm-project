@@ -21,7 +21,7 @@
 ; MISSING: LLVM ERROR: cannot open instruction restrictions file '{{.*}}missing.json'
 ; SYNTAX: LLVM ERROR: invalid instruction restrictions file '{{.*}}syntax.json': [2:0, byte={{[0-9]+}}]: Expected , or ] after array element
 ; KEY: LLVM ERROR: invalid instruction restrictions file '{{.*}}key.json': top level: unknown key 'forbiden-instructions' (expected 'version', 'forbidden-instructions', 'forbidden-immediates', 'forbidden-registers')
-; INSTR: LLVM ERROR: invalid instruction restrictions file '{{.*}}instr.json': 'forbidden-instructions': unknown instruction 'cmp'
+; INSTR: LLVM ERROR: invalid instruction restrictions file '{{.*}}instr.json': 'forbidden-instructions': unknown instruction 'frobnicate' (expected an assembly mnemonic such as 'ldp', an assembler alias such as 'mov', or an LLVM opcode name such as 'LDPXi')
 ; REG: LLVM ERROR: invalid instruction restrictions file '{{.*}}reg.json': 'forbidden-registers'[0]: unknown register 'x32'
 ; IMM: LLVM ERROR: invalid instruction restrictions file '{{.*}}imm.json': 'forbidden-immediates'[0]: expected 'values' and/or 'ranges'
 ; RANGE: LLVM ERROR: invalid instruction restrictions file '{{.*}}range.json': 'forbidden-immediates'[0]: range [5, 1] is empty
@@ -32,7 +32,7 @@
 ;--- key.json
 { "forbiden-instructions": [] }
 ;--- instr.json
-{ "forbidden-instructions": ["cmp"] }
+{ "forbidden-instructions": ["frobnicate"] }
 ;--- reg.json
 { "forbidden-registers": [ { "instruction": "add", "registers": ["x32"] } ] }
 ;--- imm.json

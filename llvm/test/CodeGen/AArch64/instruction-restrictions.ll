@@ -21,42 +21,41 @@
 ; RUN:   -aarch64-instruction-restrictions=%t/reserved.json \
 ; RUN:   < %t/reserved.ll | FileCheck %s --check-prefix=RESERVED
 ; RUN: not llc -mtriple=aarch64-linux-gnu \
-; RUN:   -aarch64-instruction-restrictions=%t/no-madd.json \
-; RUN:   < %t/mul.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
+; RUN:   -aarch64-instruction-restrictions=%t/no-rbit.json \
+; RUN:   < %t/rbit.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
 
 ;--- restrictions.json
 {
   "version": 1,
   "forbidden-instructions": ["ldp", "stp", "sdiv", "UDIVWr", "UDIVXr"],
   "forbidden-immediates": [
-    { "instruction": "add", "values": [4096], "ranges": [[16, 31]] },
+    { "instruction": ["add", "adds"], "values": [4096], "ranges": [[16, 31]] },
     { "instruction": ["ldr", "ldur"], "values": [8] },
     { "instruction": "sub", "values": ["0x50"] }
   ],
   "forbidden-registers": [
     { "instruction": "blr", "registers": ["x8", "x9", "x10"] },
-    { "instruction": "str", "registers": ["x1"] }
+    { "instruction": ["str", "stur"], "registers": ["x1"] }
   ]
 }
+
+;--- no-rbit.json
+{ "forbidden-instructions": ["rbit"] }
 
 ;--- reserved.json
 { "forbidden-registers": [ { "instruction": "*", "registers": ["x8", "x9", "x10"] } ] }
 
-;--- no-madd.json
-{ "forbidden-instructions": ["madd"] }
-
 ;--- test.ll
 declare void @use(ptr)
 
-; The callee-saved register spills and reloads are not paired, the stack
-; adjustment by 80 does not use "sub #80", and the call does not use x8-x10.
+; The callee-saved register spills and reloads are not paired, "sub sp, #80"
+; is a pre-indexed store of xzr (which keeps SP aligned), and the indirect call
+; does not use x8-x10.
 define i64 @frame(ptr %fn, ptr %p) {
 ; CHECK-LABEL: frame:
 ; CHECK-NOT:     {{stp|ldp}}
-; CHECK:         mov [[TMP:x[0-9]+]], #80
-; CHECK-NEXT:    sub sp, sp, [[TMP]]
-; CHECK-NOT:     {{stp|ldp}}
-; CHECK:         str x30, [sp, #48]
+; CHECK:         str xzr, [sp, #-80]!
+; CHECK-NEXT:    str x30, [sp, #48]
 ; CHECK-NOT:     {{stp|ldp}}
 ; CHECK:         blr {{x([0-7]|1[1-9]|2[0-9]|30)$}}
 ; CHECK-NOT:     {{stp|ldp}}
@@ -75,7 +74,7 @@ define i64 @load_offset(ptr %p) {
 ; CHECK-LABEL: load_offset:
 ; CHECK:         mov [[OFF:x[0-9]+]], #8
 ; CHECK-NEXT:    ldr [[V:x[0-9]+]], [x0, [[OFF]]]
-; CHECK:         ldr {{x[0-9]+}}, [x0, #16]
+; CHECK-NEXT:    ldr {{x[0-9]+}}, [x0, #16]
 ; CHECK-NOT:     ldp
 ; CHECK:         ret
   %p1 = getelementptr i64, ptr %p, i64 1
@@ -93,8 +92,8 @@ define i64 @add_imm(i64 %a, i64 %b) {
 ; CHECK-NEXT:    add {{x[0-9]+}}, x0, [[T1]]
 ; CHECK:         mov [[T2:x[0-9]+]], #4096
 ; CHECK-NEXT:    add {{x[0-9]+}}, x1, [[T2]]
-; CHECK-NOT:     add {{.*}}#16
-; CHECK-NOT:     add {{.*}}#4096
+; CHECK-NOT:     add{{s?}} {{.*}}#16
+; CHECK-NOT:     add{{s?}} {{.*}}#1, lsl #12
 ; CHECK:         ret
   %x = add i64 %a, 16
   %y = add i64 %b, 4096
@@ -113,11 +112,11 @@ define i64 @add_allowed(i64 %a, i64 %b) {
   ret i64 %r
 }
 
-; A store of x1 goes through a scratch register.
+; x1 may not be stored with str or stur: this aligned store becomes a
+; store-release (a stronger ordering).
 define void @store_reg(ptr %p, i64 %v) {
 ; CHECK-LABEL: store_reg:
-; CHECK:         mov [[S:x[0-9]+]], x1
-; CHECK-NEXT:    str [[S]], [x0]
+; CHECK:         stlr x1, [x0]
 ; CHECK-NEXT:    ret
   store i64 %v, ptr %p
   ret void
@@ -159,9 +158,10 @@ define i64 @reserved(i64 %a, i64 %b, i64 %c, i64 %d, ptr %p) {
   ret i64 %s2
 }
 
-;--- mul.ll
-define i32 @mul(i32 %a, i32 %b) {
-; ERR: error: <unknown>:0:0: in function mul i32 (i32, i32): cannot avoid emitting 'mul w0, w0, w1': instruction 'madd' (MADDWrrr) is forbidden by the instruction restrictions in '{{.*}}no-madd.json'
-  %r = mul i32 %a, %b
+;--- rbit.ll
+; There is no rewrite for rbit (bit reverse), so this is an error.
+define i32 @ctz(i32 %a) {
+; ERR: error: <unknown>:0:0: in function ctz i32 (i32): cannot avoid emitting 'rbit w8, w0': instruction 'rbit' (RBITWr) is forbidden by the instruction restrictions in '{{.*}}no-rbit.json'
+  %r = call i32 @llvm.cttz.i32(i32 %a, i1 false)
   ret i32 %r
 }

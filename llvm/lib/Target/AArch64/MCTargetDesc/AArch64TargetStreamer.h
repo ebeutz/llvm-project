@@ -17,6 +17,8 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/Support/AArch64BuildAttributes.h"
 #include <cstdint>
+#include <functional>
+#include <string>
 
 namespace {
 class AArch64ELFStreamer;
@@ -54,6 +56,14 @@ public:
 
   /// Callback used to implement the .inst directive.
   virtual void emitInst(uint32_t Inst);
+
+  /// If set, the assembly parser calls this for every instruction it parses
+  /// instead of emitting the instruction to \p Out itself. It returns false,
+  /// with \p Error set, to reject the instruction. This is how the
+  /// AsmPrinter applies instruction restrictions to inline assembly.
+  std::function<bool(MCStreamer &Out, const MCInst &Inst,
+                     const MCSubtargetInfo &STI, std::string &Error)>
+      ParsedInstructionHook;
 
   /// Callback used to implement the .variant_pcs directive.
   virtual void emitDirectiveVariantPCS(MCSymbol *Symbol) {};

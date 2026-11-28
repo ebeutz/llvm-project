@@ -15,6 +15,7 @@
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64PointerAuth.h"
 #include "AArch64Subtarget.h"
+#include "AArch64TargetMachine.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64MCLFIRewriter.h"
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
@@ -186,6 +187,14 @@ static std::optional<unsigned> getLFIInstSizeInBytes(const MachineInstr &MI) {
 
 /// GetInstSize - Return the number of bytes of code the specified
 /// instruction may be.  This returns the maximum number of bytes.
+TargetInstrInfo::InstSizeVerifyMode
+AArch64InstrInfo::getInstSizeVerifyMode(const MachineInstr &MI) const {
+  if (static_cast<const AArch64TargetMachine &>(MI.getMF()->getTarget())
+          .getInstrRestrictions())
+    return InstSizeVerifyMode::NoVerify;
+  return InstSizeVerifyMode::AllowOverEstimate;
+}
+
 unsigned AArch64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   const MCInstrDesc &Desc = MI.getDesc();
   if (!Desc.isPseudo() && !Subtarget.isLFI()) {

@@ -2,6 +2,9 @@
 # RUN: llc -mtriple=aarch64 -run-pass=aarch64-instr-restrictions \
 # RUN:   -aarch64-instruction-restrictions=%t/restrictions.json \
 # RUN:   -verify-machineinstrs %t/test.mir -o - | FileCheck %s
+# RUN: llc -mtriple=aarch64 -run-pass=aarch64-instr-restrictions \
+# RUN:   -aarch64-instruction-restrictions=%t/strict.json \
+# RUN:   -verify-machineinstrs %t/strict.mir -o - | FileCheck %s --check-prefix=STRICT
 
 #--- restrictions.json
 {
@@ -29,7 +32,7 @@
 # CHECK-NEXT:  $x0 = MOVKXi $x0, 0, 48
 # CHECK-NEXT:  $x8 = MOVZXi 4660, 16
 # CHECK-NEXT:  $x0 = ANDXri $x0, 6191
-# CHECK-NEXT:  $x0 = ORRXrs $x0, killed $x8, 0
+# CHECK-NEXT:  $x0 = ORRXrs $x0, $x8, 0
 # CHECK-NEXT:  RET
 ---
 name: movz
@@ -40,13 +43,13 @@ body: |
     $x0 = MOVKXi $x0, 4660, 16
     RET undef $lr, implicit $x0
 ...
+---
 # The register form of "and" cannot write SP: compute into a scratch register.
 # CHECK-LABEL: name: and_sp
 # CHECK:       $x8 = MOVNXi 15, 0
 # CHECK-NEXT:  $x8 = ANDXrs $x0, $x8, 0
-# CHECK-NEXT:  $sp = ADDXri killed $x8, 0, 0
+# CHECK-NEXT:  $sp = ADDXri $x8, 0, 0
 # CHECK-NEXT:  RET
----
 name: and_sp
 tracksRegLiveness: true
 body: |
@@ -55,19 +58,17 @@ body: |
     $sp = ANDXri $x0, 7995
     RET undef $lr
 ...
-# Forbidden pairs are split; the single loads are then checked again (here
-# the offset 8 is forbidden for ldr). The base register is loaded last.
+---
+# Forbidden pairs are split (here with single pre/post-indexed accesses);
+# "ldr #8" is forbidden, so those loads use ldur. The base is loaded last.
 # CHECK-LABEL: name: pairs
 # CHECK:       early-clobber $x0, $x1 = LDRXpre $x0, 16
-# CHECK-NEXT:  $x2 = MOVZXi 8, 0
-# CHECK-NEXT:  $x2 = LDRXroX $x0, killed $x2, 0, 0
+# CHECK-NEXT:  $x2 = LDURXi $x0, 8
 # CHECK-NEXT:  STRXui $x2, $x0, 1
 # CHECK-NEXT:  early-clobber $x0 = STRXpost $x1, $x0, -32
 # CHECK-NEXT:  $x1 = LDRXui $x0, 2
-# CHECK-NEXT:  $x8 = MOVZXi 8, 0
-# CHECK-NEXT:  $x0 = LDRXroX $x0, killed $x8, 0, 0
+# CHECK-NEXT:  $x0 = LDURXi $x0, 8
 # CHECK-NEXT:  RET
----
 name: pairs
 tracksRegLiveness: true
 body: |
@@ -78,13 +79,11 @@ body: |
     $x0, $x1 = LDPXi $x0, 1
     RET undef $lr, implicit $x0, implicit $x1
 ...
-# CHECK-LABEL: name: ldr_fp
-# CHECK:       $x8 = MOVZXi 8, 0
-# CHECK-NEXT:  $d0 = LDRDroX $x0, killed $x8, 0, 0
-# CHECK-NEXT:  $x8 = MOVZXi 8, 0
-# CHECK-NEXT:  $x0 = LDRXroX $x0, killed $x8, 0, 0
-# CHECK-NEXT:  RET
 ---
+# CHECK-LABEL: name: ldr_fp
+# CHECK:       $d0 = LDURDi $x0, 8
+# CHECK-NEXT:  $x0 = LDURXi $x0, 8
+# CHECK-NEXT:  RET
 name: ldr_fp
 tracksRegLiveness: true
 body: |
@@ -94,21 +93,16 @@ body: |
     $x0 = LDRXui $x0, 1
     RET undef $lr, implicit $d0, implicit $x0
 ...
-# Forbidden registers are replaced by a scratch register with copies in and
-# out; "sub x0, sp, #32" uses the extended register form.
-# CHECK-LABEL: name: regs
-# CHECK:       $x8 = ORRXrs $xzr, $x19, 0
-# CHECK-NEXT:  STRXui $x8, $x20, 0
-# Forbidding x19 forbids w19 too.
-# CHECK-NEXT:  $w8 = ORRWrs $wzr, $w19, 0
-# CHECK-NEXT:  STRWui $w8, $x20, 2
-# CHECK-NEXT:  $x8 = ORRXrs $xzr, $x3, 0
-# CHECK-NEXT:  $x8 = ADDXri $x8, 1, 0
-# CHECK-NEXT:  $x3 = ORRXrs $xzr, killed $x8, 0
-# CHECK-NEXT:  $x0 = MOVZXi 32, 0
-# CHECK-NEXT:  $x0 = SUBXrx64 $sp, killed $x0, 24
-# CHECK-NEXT:  RET
 ---
+# Registers forbidden for "str" and "add" lead to "stur" and "adds" (whose
+# flags are not used); "sub x0, sp, #32" becomes "subs". Forbidding x19 also
+# forbids w19.
+# CHECK-LABEL: name: regs
+# CHECK:       STURXi $x19, $x20, 0
+# CHECK-NEXT:  STURWi $w19, $x20, 8
+# CHECK-NEXT:  $x3 = ADDSXri $x3, 1, 0, implicit-def $nzcv
+# CHECK-NEXT:  $x0 = SUBSXri $sp, 32, 0, implicit-def $nzcv
+# CHECK-NEXT:  RET
 name: regs
 tracksRegLiveness: true
 body: |
@@ -124,9 +118,8 @@ body: |
 # A pre/post-indexed load/store with a forbidden offset updates the base
 # register separately.
 # CHECK-LABEL: name: writeback
-# CHECK:       $x8 = MOVZXi 8, 0
-# CHECK-NEXT:  $x1 = LDRXui $x0, 0
-# CHECK-NEXT:  $x0 = ADDXrs $x0, killed $x8, 0
+# CHECK:       $x1 = LDRXui $x0, 0
+# CHECK-NEXT:  $x0 = ADDXri $x0, 8, 0
 # CHECK-NEXT:  RET
 name: writeback
 tracksRegLiveness: true
@@ -161,9 +154,8 @@ body: |
 # CHECK-LABEL: name: after_bundle
 # CHECK:       BUNDLE
 # CHECK:       }
-# CHECK-NEXT:  $x8 = MOVZXi 8, 0
 # CHECK-NEXT:  $x2 = LDRXui $x0, 0
-# CHECK-NEXT:  $x0 = ADDXrs $x0, killed $x8, 0
+# CHECK-NEXT:  $x0 = ADDXri $x0, 8, 0
 # CHECK-NEXT:  RET
 name: after_bundle
 tracksRegLiveness: true
@@ -175,4 +167,72 @@ body: |
     }
     early-clobber $x0, $x2 = LDRXpost $x0, 8
     RET undef $lr, implicit $x0, implicit $x1, implicit $x2
+...
+
+#--- strict.json
+{ "forbidden-instructions": ["lsl", "madd", "stur", "stlr", "adds", "ldur"],
+  "forbidden-registers": [ { "instruction": ["str", "add"], "registers": ["x19", "x3"] } ] }
+
+#--- strict.mir
+# A variable shift as a barrel shifter; the flags it uses are saved and
+# restored because the csel after it reads the flags set before it.
+# STRICT-LABEL: name: varshift
+# STRICT:       $xzr = SUBSXrs $x0, $x1, 0, implicit-def $nzcv
+# STRICT-NEXT:  $[[SAVED:x[0-9]+]] = MRS 55824
+# STRICT-NEXT:  $[[ACC:x[0-9]+]] = ORRXrs $xzr, $x2, 0
+# STRICT-NEXT:  $xzr = ANDSXri $x1, 4096, implicit-def $nzcv
+# STRICT-NEXT:  $[[TMP:x[0-9]+]] = ORRXrs $xzr, $[[ACC]], 1
+# STRICT-NEXT:  $[[ACC]] = CSELXr $[[TMP]], $[[ACC]], 1, implicit $nzcv
+# STRICT-COUNT-15: {{ANDSXri|ORRXrs|CSELXr}}
+# STRICT-NEXT:  $x2 = ORRXrs $xzr, $[[ACC]], 0
+# STRICT-NEXT:  MSR 55824, $[[SAVED]], implicit-def $nzcv
+# STRICT-NEXT:  $x0 = CSELXr $x2, $x1, 11, implicit $nzcv
+---
+name: varshift
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0, $x1, $x2
+    $xzr = SUBSXrs $x0, $x1, 0, implicit-def $nzcv
+    $x2 = LSLVXr $x2, $x1
+    $x0 = CSELXr $x2, $x1, 11, implicit $nzcv
+    RET undef $lr, implicit $x0
+...
+---
+# n * m = nL * mL + ((nH * mL + nL * mH) << 32)
+# STRICT-LABEL: name: mul64
+# STRICT:       $x8 = UBFMXri $x0, 32, 63
+# STRICT-NEXT:  $x9 = UBFMXri $x1, 32, 63
+# STRICT-NEXT:  $x8 = UMADDLrrr $w8, $w1, $xzr
+# STRICT-NEXT:  $x8 = UMADDLrrr $w0, $w9, $x8
+# STRICT-NEXT:  $x8 = ORRXrs $xzr, $x8, 32
+# STRICT-NEXT:  $x9 = UMADDLrrr $w0, $w1, $xzr
+# STRICT-NEXT:  $x0 = ADDXrs $x9, $x8, 0
+# STRICT-NEXT:  RET
+name: mul64
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0, $x1
+    $x0 = MADDXrrr $x0, $x1, $xzr
+    RET undef $lr, implicit $x0
+...
+---
+# Forbidden registers are replaced by a scratch register with copies in and
+# out.
+# STRICT-LABEL: name: regs
+# STRICT:       $x8 = ORRXrs $xzr, $x19, 0
+# STRICT-NEXT:  STRXui $x8, $x20, 0
+# STRICT-NEXT:  $x8 = ORRXrs $xzr, $x3, 0
+# STRICT-NEXT:  $x8 = ADDXri $x8, 1, 0
+# STRICT-NEXT:  $x3 = ORRXrs $xzr, $x8, 0
+# STRICT-NEXT:  RET
+name: regs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x19, $x20, $x3
+    STRXui $x19, $x20, 0
+    $x3 = ADDXri $x3, 1, 0
+    RET undef $lr, implicit $x3
 ...

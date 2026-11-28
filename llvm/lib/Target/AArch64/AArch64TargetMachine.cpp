@@ -213,6 +213,10 @@ AArch64TargetMachine::AArch64TargetMachine(const Target &T, const Triple &TT,
     if (!R)
       reportFatalUsageError(R.takeError());
     InstrRestrictions = std::move(*R);
+    // Inline assembly must be parsed (even when emitting textual assembly
+    // for an external assembler) so that its instructions can be checked.
+    const_cast<MCAsmInfo &>(getMCAsmInfo())
+        .setParseInlineAsmUsingAsmParser(true);
   }
 
   if (TT.isOSBinFormatMachO()) {
@@ -248,6 +252,12 @@ AArch64TargetMachine::AArch64TargetMachine(const Target &T, const Triple &TT,
     setGlobalISel(true);
     setGlobalISelAbort(GlobalISelAbortMode::Disable);
   }
+
+  // Operations whose instructions the user's instruction restrictions forbid
+  // fall back from GlobalISel to SelectionDAG (see
+  // AArch64TargetLowering::fallBackToDAGISel).
+  if (InstrRestrictions)
+    setGlobalISelAbort(GlobalISelAbortMode::Disable);
 
   LLT::setUseExtended(true);
 
@@ -791,8 +801,11 @@ void AArch64PassConfig::addPreEmitPass() {
     addPass(createEHContGuardTargetsLegacy());
   }
 
+  // Linker optimization hints describe exact instructions, which instruction
+  // restrictions may make the AsmPrinter replace.
   if (TM->getOptLevel() != CodeGenOptLevel::None && CLOpts.enable_collect_loh &&
-      TM->getTargetTriple().isOSBinFormatMachO())
+      TM->getTargetTriple().isOSBinFormatMachO() &&
+      !getAArch64TargetMachine().getInstrRestrictions())
     addPass(createAArch64CollectLOHPass());
 
   // Apply code layout optimizations. Run late so detection reflects the
@@ -817,8 +830,11 @@ void AArch64PassConfig::addPostBBSections() {
   if (CLOpts.enable_branch_relax)
     addPass(&BranchRelaxationPassID);
 
+  // Compressed jump tables depend on the exact code size, which instruction
+  // restrictions may make the AsmPrinter change.
   if (TM->getOptLevel() != CodeGenOptLevel::None &&
-      CLOpts.enable_compress_jump_tables)
+      CLOpts.enable_compress_jump_tables &&
+      !getAArch64TargetMachine().getInstrRestrictions())
     addPass(createAArch64CompressJumpTablesPass());
 }
 

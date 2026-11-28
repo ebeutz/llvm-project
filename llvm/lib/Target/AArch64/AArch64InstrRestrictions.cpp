@@ -13,11 +13,12 @@
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
-#include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/JSON.h"
@@ -143,18 +144,21 @@ Error AArch64InstrRestrictions::parseImpl(StringRef Buffer) {
   // Compute the mnemonic of every opcode once.
   unsigned NumOpcodes = MII.getNumOpcodes();
   Mnemonics.resize(NumOpcodes);
-  {
-    AArch64InstPrinter Printer(MAI, MII, MRI);
-    for (unsigned Opc = 0; Opc != NumOpcodes; ++Opc) {
-      if (MII.get(Opc).isPseudo())
-        continue;
-      MCInst I;
-      I.setOpcode(Opc);
-      std::pair<const char *, uint64_t> M = Printer.getMnemonic(I);
-      if (M.first)
-        Mnemonics[Opc] = canonicalMnemonic(M.first);
-    }
+  Printer = std::make_unique<AArch64InstPrinter>(MAI, MII, MRI);
+  for (unsigned Opc = 0; Opc != NumOpcodes; ++Opc) {
+    if (MII.get(Opc).isPseudo())
+      continue;
+    MCInst I;
+    I.setOpcode(Opc);
+    std::pair<const char *, uint64_t> M = Printer->getMnemonic(I);
+    if (M.first)
+      Mnemonics[Opc] = canonicalMnemonic(M.first);
   }
+  StringSet<> KnownAliases;
+  for (const char *A : getKnownAliases())
+    KnownAliases.insert(A);
+  // Alias names referred to by the rules; target -2 - K stands for alias K.
+  SmallVector<std::string, 4> AliasNames;
 
   // Register names: both the assembly name (e.g. "x29") and the LLVM name
   // (e.g. "FP"), case-insensitively.
@@ -169,23 +173,33 @@ Error AArch64InstrRestrictions::parseImpl(StringRef Buffer) {
   RegNames.try_emplace("ip0", AArch64::X16);
   RegNames.try_emplace("ip1", AArch64::X17);
 
+  // Resolve an instruction name to targets: opcodes (>= 0) and/or an alias
+  // (-2 - K).
   auto ResolveInstruction = [&](StringRef Name, const Twine &Context,
-                                SmallVectorImpl<unsigned> &Opcodes) -> Error {
+                                SmallVectorImpl<int> &Targets) -> Error {
     Name = Name.trim();
     std::string Lower = Name.lower();
+    size_t Before = Targets.size();
     for (unsigned Opc = 0; Opc != NumOpcodes; ++Opc) {
       if (MII.get(Opc).isPseudo())
         continue;
       if (MII.getName(Opc) == Name ||
           (!Mnemonics[Opc].empty() && Mnemonics[Opc] == Lower))
-        Opcodes.push_back(Opc);
+        Targets.push_back(Opc);
     }
-    if (Opcodes.empty())
+    if (KnownAliases.contains(Lower)) {
+      auto It = find(AliasNames, Lower);
+      if (It == AliasNames.end()) {
+        AliasNames.push_back(Lower);
+        It = std::prev(AliasNames.end());
+      }
+      Targets.push_back(-2 - static_cast<int>(It - AliasNames.begin()));
+    }
+    if (Targets.size() == Before)
       return makeError(Context + ": unknown instruction '" + Name +
-                       "' (expected an assembly mnemonic such as 'ldp' or an "
-                       "LLVM opcode name such as 'LDPXi'; assembler aliases "
-                       "such as 'mov' or 'cmp' must be given as the "
-                       "underlying instruction)");
+                       "' (expected an assembly mnemonic such as 'ldp', an "
+                       "assembler alias such as 'mov', or an LLVM opcode "
+                       "name such as 'LDPXi')");
     return Error::success();
   };
 
@@ -204,15 +218,17 @@ Error AArch64InstrRestrictions::parseImpl(StringRef Buffer) {
         Targets.push_back(-1);
         continue;
       }
-      SmallVector<unsigned, 8> Opcodes;
-      if (Error E = ResolveInstruction(Name, Context, Opcodes))
+      if (Error E = ResolveInstruction(Name, Context, Targets))
         return E;
-      append_range(Targets, Opcodes);
     }
     return Error::success();
   };
   auto GetRules = [&](int Target) -> OpcodeRules & {
-    return Target < 0 ? Wildcard : Rules[Target];
+    if (Target == -1)
+      return Wildcard;
+    if (Target < -1)
+      return AliasRules[AliasNames[-2 - Target]];
+    return Rules[Target];
   };
 
   Expected<json::Value> Root = json::parse(Buffer);
@@ -243,12 +259,12 @@ Error AArch64InstrRestrictions::parseImpl(StringRef Buffer) {
       if (Name.trim() == "*")
         return makeError("'forbidden-instructions': '*' would forbid every "
                          "instruction");
-      SmallVector<unsigned, 8> Opcodes;
+      SmallVector<int, 8> Targets;
       if (Error E =
-              ResolveInstruction(Name, "'forbidden-instructions'", Opcodes))
+              ResolveInstruction(Name, "'forbidden-instructions'", Targets))
         return E;
-      for (unsigned Opc : Opcodes)
-        Rules[Opc].Forbidden = true;
+      for (int T : Targets)
+        GetRules(T).Forbidden = true;
     }
   }
 
@@ -520,55 +536,57 @@ AArch64InstrRestrictions::getCheckedImmediates(unsigned Opcode,
   return Result;
 }
 
+void AArch64InstrRestrictions::checkRules(
+    const OpcodeRules &Rules, unsigned Opcode, ArrayRef<Operand> Ops,
+    ArrayRef<CheckedImm> Semantic, SmallVectorImpl<Violation> &Vs) const {
+  if (Rules.Forbidden)
+    Vs.push_back({Violation::ForbiddenInstruction, 0, 0, MCRegister()});
+  for (const ImmRule &Rule : Rules.Imms) {
+    if (Rule.OpIdx) {
+      unsigned I = *Rule.OpIdx;
+      if (I < Ops.size() && Ops[I].Kind == Operand::ImmOp &&
+          Rule.matches(Ops[I].Imm))
+        Vs.push_back(
+            {Violation::ForbiddenImmediate, I, Ops[I].Imm, MCRegister()});
+      continue;
+    }
+    for (const CheckedImm &CI : Semantic)
+      if (Rule.matches(CI.Value))
+        Vs.push_back(
+            {Violation::ForbiddenImmediate, CI.OpIdx, CI.Value, MCRegister()});
+  }
+  if (!Rules.Regs.empty())
+    for (auto [Idx, Op] : enumerate(Ops))
+      if (Op.Kind == Operand::RegOp && Op.R && is_contained(Rules.Regs, Op.R))
+        Vs.push_back({Violation::ForbiddenRegister, static_cast<unsigned>(Idx),
+                      0, Op.R});
+}
+
 bool AArch64InstrRestrictions::check(
     unsigned Opcode, ArrayRef<Operand> Ops,
     SmallVectorImpl<Violation> *Violations) const {
-  bool OK = true;
-  auto Report = [&](Violation V) {
-    OK = false;
-    if (Violations)
-      Violations->push_back(V);
-  };
-
   const OpcodeRules *R = getRules(Opcode);
-  if (R && R->Forbidden)
-    Report({Violation::ForbiddenInstruction, 0, 0, MCRegister()});
-
-  if ((R && !R->Imms.empty()) || !Wildcard.Imms.empty()) {
-    auto CheckRules = [&](const OpcodeRules &Rules,
-                          ArrayRef<CheckedImm> Semantic) {
-      for (const ImmRule &Rule : Rules.Imms) {
-        if (Rule.OpIdx) {
-          unsigned I = *Rule.OpIdx;
-          if (I < Ops.size() && Ops[I].Kind == Operand::ImmOp &&
-              Rule.matches(Ops[I].Imm))
-            Report(
-                {Violation::ForbiddenImmediate, I, Ops[I].Imm, MCRegister()});
-          continue;
-        }
-        for (const CheckedImm &CI : Semantic)
-          if (Rule.matches(CI.Value))
-            Report({Violation::ForbiddenImmediate, CI.OpIdx, CI.Value,
-                    MCRegister()});
-      }
-    };
-    SmallVector<CheckedImm, 2> Semantic =
-        getCheckedImmediates(Opcode, Ops, MII);
-    if (R)
-      CheckRules(*R, Semantic);
-    CheckRules(Wildcard, Semantic);
+  bool HasWildcard = !Wildcard.Imms.empty() || !Wildcard.Regs.empty();
+  if (!R && !HasWildcard)
+    return true;
+  SmallVector<CheckedImm, 2> Semantic;
+  if ((R && !R->Imms.empty()) || !Wildcard.Imms.empty())
+    Semantic = getCheckedImmediates(Opcode, Ops, MII);
+  SmallVector<Violation, 4> Vs;
+  if (R)
+    checkRules(*R, Opcode, Ops, Semantic, Vs);
+  if (HasWildcard) {
+    SmallVector<Violation, 2> WVs;
+    checkRules(Wildcard, Opcode, Ops, Semantic, WVs);
+    for (const Violation &V : WVs)
+      if (none_of(Vs, [&](const Violation &W) {
+            return W.Kind == V.Kind && W.OpIdx == V.OpIdx;
+          }))
+        Vs.push_back(V);
   }
-
-  if ((R && !R->Regs.empty()) || !Wildcard.Regs.empty()) {
-    for (auto [Idx, Op] : enumerate(Ops)) {
-      if (Op.Kind != Operand::RegOp || !Op.R)
-        continue;
-      if (isRegisterForbidden(Opcode, Op.R))
-        Report({Violation::ForbiddenRegister, static_cast<unsigned>(Idx), 0,
-                Op.R});
-    }
-  }
-  return OK;
+  if (Violations)
+    append_range(*Violations, Vs);
+  return Vs.empty();
 }
 
 AArch64InstrRestrictions::OperandList
@@ -585,28 +603,159 @@ AArch64InstrRestrictions::getOperands(const MCInst &Inst) {
   return Ops;
 }
 
-AArch64InstrRestrictions::OperandList
-AArch64InstrRestrictions::getOperands(const MachineInstr &MI) {
-  OperandList Ops;
-  for (const MachineOperand &MO : MI.explicit_operands()) {
-    if (MO.isReg())
-      Ops.push_back(Operand::reg(MO.getReg().asMCReg()));
-    else if (MO.isImm())
-      Ops.push_back(Operand::imm(MO.getImm()));
-    else
-      Ops.push_back(Operand());
+bool AArch64InstrRestrictions::check(
+    const MCInst &Inst, const MCSubtargetInfo *STI,
+    SmallVectorImpl<Violation> *Violations) const {
+  OperandList Ops = getOperands(Inst);
+  SmallVector<Violation, 4> Vs;
+  check(Inst.getOpcode(), Ops, &Vs);
+  if (STI && !AliasRules.empty()) {
+    auto It = AliasRules.find(getPrintedMnemonic(Inst, *STI));
+    if (It != AliasRules.end()) {
+      SmallVector<CheckedImm, 2> Semantic =
+          getCheckedImmediates(Inst.getOpcode(), Ops, MII);
+      SmallVector<Violation, 2> AliasVs;
+      checkRules(It->second, Inst.getOpcode(), Ops, Semantic, AliasVs);
+      // Don't report what the opcode's own rules already reported.
+      for (const Violation &V : AliasVs)
+        if (none_of(Vs, [&](const Violation &W) {
+              return W.Kind == V.Kind && W.OpIdx == V.OpIdx;
+            }))
+          Vs.push_back(V);
+    }
   }
-  return Ops;
+  if (Violations)
+    append_range(*Violations, Vs);
+  return Vs.empty();
 }
 
-bool AArch64InstrRestrictions::check(
-    const MCInst &Inst, SmallVectorImpl<Violation> *Violations) const {
-  return check(Inst.getOpcode(), getOperands(Inst), Violations);
+std::string
+AArch64InstrRestrictions::getPrintedMnemonic(const MCInst &Inst,
+                                             const MCSubtargetInfo &STI) const {
+  std::string Text;
+  raw_string_ostream OS(Text);
+  Printer->printInst(&Inst, /*Address=*/0, "", STI, OS);
+  return canonicalMnemonic(StringRef(Text).ltrim());
 }
 
-bool AArch64InstrRestrictions::check(
-    const MachineInstr &MI, SmallVectorImpl<Violation> *Violations) const {
-  return check(MI.getOpcode(), getOperands(MI), Violations);
+ArrayRef<const char *> AArch64InstrRestrictions::getKnownAliases() {
+  // Assembler aliases: mnemonics the instruction printer may use for an
+  // instruction whose canonical mnemonic is different.
+  static const char *const Aliases[] = {
+      // Integer data processing.
+      "asr",
+      "bfc",
+      "bfi",
+      "bfxil",
+      "cinc",
+      "cinv",
+      "cmn",
+      "cmp",
+      "cneg",
+      "cset",
+      "csetm",
+      "lsl",
+      "lsr",
+      "mneg",
+      "mov",
+      "mul",
+      "mvn",
+      "neg",
+      "negs",
+      "ngc",
+      "ngcs",
+      "ror",
+      "sbfiz",
+      "sbfx",
+      "smnegl",
+      "smull",
+      "sxtb",
+      "sxth",
+      "sxtw",
+      "tst",
+      "ubfiz",
+      "ubfx",
+      "umnegl",
+      "umull",
+      "uxtb",
+      "uxth",
+      "uxtw",
+      // Branches, hints, barriers and system instructions.
+      "at",
+      "autia1716",
+      "autiasp",
+      "autiaz",
+      "autib1716",
+      "autibsp",
+      "autibz",
+      "bti",
+      "clrbhb",
+      "csdb",
+      "dc",
+      "dgh",
+      "esb",
+      "gcsb",
+      "ic",
+      "nop",
+      "pacia1716",
+      "paciasp",
+      "paciaz",
+      "pacib1716",
+      "pacibsp",
+      "pacibz",
+      "pacm",
+      "psb",
+      "pssbb",
+      "sev",
+      "sevl",
+      "smstart",
+      "smstop",
+      "ssbb",
+      "tlbi",
+      "tsb",
+      "wfe",
+      "wfi",
+      "xpaclri",
+      "yield",
+      // Atomics without a result.
+      "stadd",
+      "staddl",
+      "stclr",
+      "stclrl",
+      "steor",
+      "steorl",
+      "stset",
+      "stsetl",
+      "stsmax",
+      "stsmaxl",
+      "stsmin",
+      "stsminl",
+      "stumax",
+      "stumaxl",
+      "stumin",
+      "stuminl",
+      // Floating point, Advanced SIMD and SVE.
+      "cmle",
+      "cmlo",
+      "cmls",
+      "cmlt",
+      "facle",
+      "faclt",
+      "fcmle",
+      "fcmlt",
+      "fmov",
+      "movi",
+      "movs",
+      "mvni",
+      "not",
+      "nots",
+      "pfalse",
+      "sxtl",
+      "sxtl2",
+      "uxtl",
+      "uxtl2",
+  };
+  return Aliases;
 }
 
 std::string AArch64InstrRestrictions::describe(unsigned Opcode,

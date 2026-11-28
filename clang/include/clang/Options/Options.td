@@ -6071,8 +6071,11 @@ def minstruction_restrictions_EQ : Joined<["-"], "minstruction-restrictions=">,
            "listed in the JSON file <file> (AArch64 only)">,
   DocBrief<[{Read a JSON file listing instructions that must not be emitted,
 immediate values an instruction must not use, and registers an instruction
-must not use. The code generator rewrites instructions to avoid these where it
-can, and reports an error for any instruction it cannot avoid. For example:
+must not use. Instructions are named by assembly mnemonic, by assembler alias
+(such as ``mov`` or ``cmp``) or by LLVM opcode name. The compiler rewrites
+every instruction that violates a restriction, including the instructions of
+inline assembly, into equivalent allowed instructions, and reports an error
+for any instruction that has no allowed equivalent. For example:
 
 .. code-block:: json
 
@@ -6086,8 +6089,8 @@ can, and reports an error for any instruction it cannot avoid. For example:
     ]
   }
 
-Instructions are named by assembly mnemonic or LLVM opcode name. When linking
-with LTO, the option is passed on to the linker's code generator.}]>;
+When linking with LTO, the option is passed on to the linker's code
+generator.}]>;
 def mmark_bti_property : Flag<["-"], "mmark-bti-property">,
   Group<m_aarch64_Features_Group>,
   HelpText<"Add .note.gnu.property with BTI to assembly files (AArch64 only)">;

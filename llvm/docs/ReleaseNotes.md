@@ -322,11 +322,12 @@ Makes programs 10x faster by doing Special New Thing.
 
 * Added support for C2-Pro and C2-Ultra CPUs.
 * Added `-aarch64-instruction-restrictions=<file>`, which reads a JSON file
-  listing instructions, immediate values and registers that must not be
-  emitted. Forbidden integer divisions are lowered to libcalls, a late pass
-  rewrites load/store pairs, immediate forms and register operands to avoid
-  the restrictions, and any instruction that cannot be avoided is reported as
-  an error.
+  listing instructions (by mnemonic, assembler alias or opcode), immediate
+  values and registers that must not be emitted. Operations with no allowed
+  instructions become libcalls, and every other violating instruction,
+  including those of inline assembly, is rewritten into an equivalent
+  sequence of allowed instructions. Any instruction that cannot be rewritten
+  is reported as an error.
 * Added support for hardening return address signing against PACMAN attacks.
   Functions with the `"sign-return-address-harden"="load-return-address"`
   attribute perform a load from the return address before returning, reducing the

@@ -624,6 +624,14 @@ private:
   /// make the right decision when generating code for different targets.
   const AArch64Subtarget *Subtarget;
 
+  /// Whether the user's instruction restrictions changed how some operations
+  /// are lowered.
+  bool RestrictionsAffectISel = false;
+
+  /// Lower operations whose instructions the user's instruction restrictions
+  /// forbid to libcalls or other operations.
+  void applyInstrRestrictions();
+
   bool isExtFreeImpl(const Instruction *Ext) const override;
 
   void addTypeForNEON(MVT VT);

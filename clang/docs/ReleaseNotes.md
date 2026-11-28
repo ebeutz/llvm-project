@@ -1480,9 +1480,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 #### Arm and AArch64 Support
 
 - Added the AArch64 option `-minstruction-restrictions=<file>`, which reads a
-  JSON file listing instructions to avoid emitting, immediate values an
-  instruction must not use, and registers an instruction must not use. The
-  compiler avoids them where it can and reports an error otherwise.
+  JSON file listing instructions to avoid emitting (by mnemonic, assembler
+  alias or opcode name), immediate values an instruction must not use, and
+  registers an instruction must not use. The compiler rewrites the generated
+  code and inline assembly to avoid them, and reports an error for any
+  instruction that has no allowed equivalent.
 
 - Added support for the following Arm processors (command-line identifiers in
   parentheses):
