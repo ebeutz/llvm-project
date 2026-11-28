@@ -71,6 +71,7 @@ LLVMInitializeAArch64Target() {
   auto &PR = *PassRegistry::getPassRegistry();
   initializeGlobalISel(PR);
   initializeAArch64A53Fix835769LegacyPass(PR);
+  initializeAArch64InstrRestrictionsPassPass(PR);
   initializeAArch64A57FPLoadBalancingLegacyPass(PR);
   initializeAArch64CodeLayoutOptPass(PR);
   initializeAArch64AdvSIMDScalarLegacyPass(PR);
@@ -203,6 +204,16 @@ AArch64TargetMachine::AArch64TargetMachine(const Target &T, const Triple &TT,
           Options.MCOptions.LibraryOptions)),
       TLOF(createTLOF(getTargetTriple())), isLittle(LittleEndian) {
   initAsmInfo();
+
+  if (!CLOpts.instruction_restrictions.empty()) {
+    Expected<std::unique_ptr<AArch64InstrRestrictions>> R =
+        AArch64InstrRestrictions::loadFromFile(
+            CLOpts.instruction_restrictions, *getMCInstrInfo(),
+            getMCRegisterInfo(), getMCAsmInfo());
+    if (!R)
+      reportFatalUsageError(R.takeError());
+    InstrRestrictions = std::move(*R);
+  }
 
   if (TT.isOSBinFormatMachO()) {
     this->Options.TrapUnreachable = true;
@@ -795,6 +806,12 @@ void AArch64PassConfig::addPostBBSections() {
   addPass(createAArch64PointerAuthPass());
   if (CLOpts.enable_branch_targets)
     addPass(createAArch64BranchTargetsPass());
+  // Rewrite instructions that violate the user's instruction restrictions.
+  // This runs after everything that may create new instructions (other than
+  // the AsmPrinter, which checks what it emits), but before branch relaxation
+  // since it can make the code larger.
+  if (getAArch64TargetMachine().getInstrRestrictions())
+    addPass(createAArch64InstrRestrictionsPass());
   // Relax conditional branch instructions if they're otherwise out of
   // range of their destination.
   if (CLOpts.enable_branch_relax)

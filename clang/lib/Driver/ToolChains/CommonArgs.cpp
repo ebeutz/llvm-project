@@ -1389,6 +1389,15 @@ void tools::addLTOOptions(const ToolChain &ToolChain, const ArgList &Args,
     CmdArgs.push_back(
         Args.MakeArgString(Twine(PluginOptPrefix) + "stats-file=" + StatsFile));
 
+  // With LTO, AArch64 code generation happens in the linker, which needs the
+  // instruction restrictions too.
+  if (Triple.isAArch64())
+    if (Arg *A = Args.getLastArg(options::OPT_minstruction_restrictions_EQ))
+      CmdArgs.push_back(
+          Args.MakeArgString(Twine(PluginOptPrefix) +
+                             "-aarch64-instruction-restrictions=" +
+                             A->getValue()));
+
   // Setup crash diagnostics dir.
   if (Arg *A = Args.getLastArg(options::OPT_fcrash_diagnostics_dir))
     CmdArgs.push_back(Args.MakeArgString(

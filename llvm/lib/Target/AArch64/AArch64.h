@@ -67,6 +67,7 @@ ModulePass *createAArch64PromoteConstantPass();
 FunctionPass *createAArch64ConditionOptimizerLegacyPass();
 FunctionPass *createAArch64A57FPLoadBalancingLegacyPass();
 FunctionPass *createAArch64A53Fix835769LegacyPass();
+FunctionPass *createAArch64InstrRestrictionsPass();
 FunctionPass *createFalkorHWPFFixPass();
 FunctionPass *createFalkorMarkStridedAccessesPass();
 FunctionPass *createAArch64PointerAuthPass();
@@ -167,6 +168,7 @@ FunctionPass *createAArch64StackTaggingPreRALegacyPass();
 ModulePass *createAArch64Arm64ECCallLoweringPass();
 
 void initializeAArch64A53Fix835769LegacyPass(PassRegistry &);
+void initializeAArch64InstrRestrictionsPassPass(PassRegistry &);
 void initializeAArch64A57FPLoadBalancingLegacyPass(PassRegistry &);
 void initializeAArch64AdvSIMDScalarLegacyPass(PassRegistry &);
 void initializeAArch64AsmPrinterPass(PassRegistry &);

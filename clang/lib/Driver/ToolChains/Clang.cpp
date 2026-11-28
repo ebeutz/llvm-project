@@ -1735,6 +1735,17 @@ void Clang::AddAArch64TargetArgs(const ArgList &Args,
 
   RenderAArch64ABI(Triple, Args, CmdArgs);
 
+  // Forward the instruction restrictions file to the backend.
+  if (Arg *A = Args.getLastArg(options::OPT_minstruction_restrictions_EQ)) {
+    StringRef Path = A->getValue();
+    const Driver &D = getToolChain().getDriver();
+    if (!D.getVFS().exists(Path))
+      D.Diag(diag::err_drv_no_such_file) << Path;
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back(
+        Args.MakeArgString("-aarch64-instruction-restrictions=" + Path));
+  }
+
   // Forward the -mglobal-merge option for explicit control over the pass.
   if (Arg *A = Args.getLastArg(options::OPT_mglobal_merge,
                                options::OPT_mno_global_merge)) {

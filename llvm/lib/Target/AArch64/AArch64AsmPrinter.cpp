@@ -17,6 +17,7 @@
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64RegisterInfo.h"
 #include "AArch64Subtarget.h"
+#include "AArch64TargetMachine.h"
 #include "AArch64TargetObjectFile.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64InstPrinter.h"
@@ -48,6 +49,7 @@
 #include "llvm/IR/Analysis.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Mangler.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -56,6 +58,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCInstPrinter.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCSectionMachO.h"
 #include "llvm/MC/MCStreamer.h"
@@ -102,6 +105,14 @@ class AArch64AsmPrinter : public AsmPrinter {
   MapVector<MCSection *, std::vector<std::pair<MCSymbol *, MCSymbol *>>>
       SectionToImportedFunctionCalls;
   unsigned PAuthIFuncNextUniqueID = 1;
+  /// The machine instruction being emitted, if any.
+  const MachineInstr *CurrentMI = nullptr;
+  /// Used to print instructions in instruction restriction diagnostics.
+  std::unique_ptr<MCInstPrinter> RestrictionsInstPrinter;
+
+  /// Report an error if \p Inst is not allowed by the user's instruction
+  /// restrictions.
+  void checkInstrRestrictions(const MCInst &Inst);
 
 public:
   static char ID;
@@ -3452,7 +3463,42 @@ void AArch64AsmPrinter::emitAtomicFetchHintPseudoExpansion(
 // instructions) auto-generated.
 #include "AArch64GenMCPseudoLowering.inc"
 
+void AArch64AsmPrinter::checkInstrRestrictions(const MCInst &Inst) {
+  const AArch64InstrRestrictions *R =
+      static_cast<const AArch64TargetMachine &>(TM).getInstrRestrictions();
+  if (!R)
+    return;
+  SmallVector<AArch64InstrRestrictions::Violation, 2> Violations;
+  if (R->check(Inst, &Violations))
+    return;
+
+  if (!RestrictionsInstPrinter)
+    RestrictionsInstPrinter.reset(TM.getTarget().createMCInstPrinter(
+        TM.getTargetTriple(), /*SyntaxVariant=*/0, MAI, *TM.getMCInstrInfo(),
+        TM.getMCRegisterInfo()));
+  std::string InstText;
+  if (RestrictionsInstPrinter) {
+    raw_string_ostream OS(InstText);
+    RestrictionsInstPrinter->printInst(&Inst, /*Address=*/0, "", *STI, OS);
+  }
+  StringRef Text = StringRef(InstText).trim();
+
+  for (const AArch64InstrRestrictions::Violation &V : Violations) {
+    std::string Msg = R->describe(Inst.getOpcode(), V);
+    if (!Text.empty())
+      Msg = "cannot avoid emitting '" + Text.str() + "': " + Msg;
+    if (CurrentMI && CurrentMI->getMF()) {
+      const Function &F = CurrentMI->getMF()->getFunction();
+      F.getContext().diagnose(
+          DiagnosticInfoUnsupported(F, Msg, CurrentMI->getDebugLoc()));
+    } else {
+      OutContext.reportError(SMLoc(), Msg);
+    }
+  }
+}
+
 void AArch64AsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst) {
+  checkInstrRestrictions(Inst);
   S.emitInstruction(Inst, *STI);
 #ifndef NDEBUG
   ++InstsEmitted;
@@ -3461,6 +3507,7 @@ void AArch64AsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst) {
 
 void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
   AArch64_MC::verifyInstructionPredicates(MI->getOpcode(), STI->getFeatureBits());
+  SaveAndRestore CurrentMIGuard(CurrentMI, MI);
 
 #ifndef NDEBUG
   InstsEmitted = 0;

@@ -6065,6 +6065,29 @@ def mfix_cortex_a53_843419 : Flag<["-"], "mfix-cortex-a53-843419">,
 def mno_fix_cortex_a53_843419 : Flag<["-"], "mno-fix-cortex-a53-843419">,
   Group<m_aarch64_Features_Group>,
   HelpText<"Don't work around Cortex-A53 erratum 843419 (AArch64 only)">;
+def minstruction_restrictions_EQ : Joined<["-"], "minstruction-restrictions=">,
+  Group<m_aarch64_Features_Group>, MetaVarName<"<file>">,
+  HelpText<"Avoid emitting the instructions, immediate values and registers "
+           "listed in the JSON file <file> (AArch64 only)">,
+  DocBrief<[{Read a JSON file listing instructions that must not be emitted,
+immediate values an instruction must not use, and registers an instruction
+must not use. The code generator rewrites instructions to avoid these where it
+can, and reports an error for any instruction it cannot avoid. For example:
+
+.. code-block:: json
+
+  {
+    "forbidden-instructions": ["ldp", "stp", "udiv", "sdiv"],
+    "forbidden-immediates": [
+      { "instruction": "add", "values": [4096], "ranges": [[256, 511]] }
+    ],
+    "forbidden-registers": [
+      { "instruction": "blr", "registers": ["x16", "x17"] }
+    ]
+  }
+
+Instructions are named by assembly mnemonic or LLVM opcode name. When linking
+with LTO, the option is passed on to the linker's code generator.}]>;
 def mmark_bti_property : Flag<["-"], "mmark-bti-property">,
   Group<m_aarch64_Features_Group>,
   HelpText<"Add .note.gnu.property with BTI to assembly files (AArch64 only)">;

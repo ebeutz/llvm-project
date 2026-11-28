@@ -1,0 +1,178 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llc -mtriple=aarch64 -run-pass=aarch64-instr-restrictions \
+# RUN:   -aarch64-instruction-restrictions=%t/restrictions.json \
+# RUN:   -verify-machineinstrs %t/test.mir -o - | FileCheck %s
+
+#--- restrictions.json
+{
+  "forbidden-instructions": ["ldp", "STPXpost", "STPQpre"],
+  "forbidden-immediates": [
+    { "instruction": "movz", "values": [42] },
+    { "instruction": "movk", "values": ["0x12340000"] },
+    { "instruction": "and", "values": ["0xfffffffffffffff0"] },
+    { "instruction": "ldr", "values": [8] },
+    { "instruction": "sub", "values": [32] }
+  ],
+  "forbidden-registers": [
+    { "instruction": "str", "registers": ["x19"] },
+    { "instruction": "add", "registers": ["x3"] }
+  ]
+}
+
+#--- test.mir
+# A movz with a forbidden immediate is rematerialized with movn + movk; a
+# movk with a forbidden immediate becomes and + orr.
+# CHECK-LABEL: name: movz
+# CHECK:       $x0 = MOVNXi 65493, 0
+# CHECK-NEXT:  $x0 = MOVKXi $x0, 0, 16
+# CHECK-NEXT:  $x0 = MOVKXi $x0, 0, 32
+# CHECK-NEXT:  $x0 = MOVKXi $x0, 0, 48
+# CHECK-NEXT:  $x8 = MOVZXi 4660, 16
+# CHECK-NEXT:  $x0 = ANDXri $x0, 6191
+# CHECK-NEXT:  $x0 = ORRXrs $x0, killed $x8, 0
+# CHECK-NEXT:  RET
+---
+name: movz
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $x0 = MOVZXi 42, 0
+    $x0 = MOVKXi $x0, 4660, 16
+    RET undef $lr, implicit $x0
+...
+# The register form of "and" cannot write SP: compute into a scratch register.
+# CHECK-LABEL: name: and_sp
+# CHECK:       $x8 = MOVNXi 15, 0
+# CHECK-NEXT:  $x8 = ANDXrs $x0, $x8, 0
+# CHECK-NEXT:  $sp = ADDXri killed $x8, 0, 0
+# CHECK-NEXT:  RET
+---
+name: and_sp
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0
+    $sp = ANDXri $x0, 7995
+    RET undef $lr
+...
+# Forbidden pairs are split; the single loads are then checked again (here
+# the offset 8 is forbidden for ldr). The base register is loaded last.
+# CHECK-LABEL: name: pairs
+# CHECK:       early-clobber $x0, $x1 = LDRXpre $x0, 16
+# CHECK-NEXT:  $x2 = MOVZXi 8, 0
+# CHECK-NEXT:  $x2 = LDRXroX $x0, killed $x2, 0, 0
+# CHECK-NEXT:  STRXui $x2, $x0, 1
+# CHECK-NEXT:  early-clobber $x0 = STRXpost $x1, $x0, -32
+# CHECK-NEXT:  $x1 = LDRXui $x0, 2
+# CHECK-NEXT:  $x8 = MOVZXi 8, 0
+# CHECK-NEXT:  $x0 = LDRXroX $x0, killed $x8, 0, 0
+# CHECK-NEXT:  RET
+---
+name: pairs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0, $x1, $x2
+    early-clobber $x0, $x1, $x2 = LDPXpre $x0, 2
+    early-clobber $x0 = STPXpost $x1, $x2, $x0, -4
+    $x0, $x1 = LDPXi $x0, 1
+    RET undef $lr, implicit $x0, implicit $x1
+...
+# CHECK-LABEL: name: ldr_fp
+# CHECK:       $x8 = MOVZXi 8, 0
+# CHECK-NEXT:  $d0 = LDRDroX $x0, killed $x8, 0, 0
+# CHECK-NEXT:  $x8 = MOVZXi 8, 0
+# CHECK-NEXT:  $x0 = LDRXroX $x0, killed $x8, 0, 0
+# CHECK-NEXT:  RET
+---
+name: ldr_fp
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0
+    $d0 = LDRDui $x0, 1
+    $x0 = LDRXui $x0, 1
+    RET undef $lr, implicit $d0, implicit $x0
+...
+# Forbidden registers are replaced by a scratch register with copies in and
+# out; "sub x0, sp, #32" uses the extended register form.
+# CHECK-LABEL: name: regs
+# CHECK:       $x8 = ORRXrs $xzr, $x19, 0
+# CHECK-NEXT:  STRXui $x8, $x20, 0
+# Forbidding x19 forbids w19 too.
+# CHECK-NEXT:  $w8 = ORRWrs $wzr, $w19, 0
+# CHECK-NEXT:  STRWui $w8, $x20, 2
+# CHECK-NEXT:  $x8 = ORRXrs $xzr, $x3, 0
+# CHECK-NEXT:  $x8 = ADDXri $x8, 1, 0
+# CHECK-NEXT:  $x3 = ORRXrs $xzr, killed $x8, 0
+# CHECK-NEXT:  $x0 = MOVZXi 32, 0
+# CHECK-NEXT:  $x0 = SUBXrx64 $sp, killed $x0, 24
+# CHECK-NEXT:  RET
+---
+name: regs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x19, $x20, $x3
+    STRXui $x19, $x20, 0
+    STRWui $w19, $x20, 2
+    $x3 = ADDXri $x3, 1, 0
+    $x0 = SUBXri $sp, 32, 0
+    RET undef $lr, implicit $x3, implicit $x0
+...
+---
+# A pre/post-indexed load/store with a forbidden offset updates the base
+# register separately.
+# CHECK-LABEL: name: writeback
+# CHECK:       $x8 = MOVZXi 8, 0
+# CHECK-NEXT:  $x1 = LDRXui $x0, 0
+# CHECK-NEXT:  $x0 = ADDXrs $x0, killed $x8, 0
+# CHECK-NEXT:  RET
+name: writeback
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0
+    early-clobber $x0, $x1 = LDRXpost $x0, 8
+    RET undef $lr, implicit $x0, implicit $x1
+...
+---
+# A writeback pair whose offset does not fit a single pre/post-indexed
+# instruction updates the base with add/sub.
+# CHECK-LABEL: name: pair_large_offset
+# CHECK:       $q1 = LDRQui $sp, 1
+# CHECK-NEXT:  $q0 = LDRQui $sp, 0
+# CHECK-NEXT:  $sp = ADDXri $sp, 320, 0
+# CHECK-NEXT:  $sp = SUBXri $sp, 320, 0
+# CHECK-NEXT:  STRQui $q0, $sp, 0
+# CHECK-NEXT:  STRQui $q1, $sp, 1
+# CHECK-NEXT:  RET
+name: pair_large_offset
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $q0, $q1
+    early-clobber $sp, $q0, $q1 = LDPQpost $sp, 20
+    early-clobber $sp = STPQpre $q0, $q1, $sp, -20
+    RET undef $lr, implicit $q0, implicit $q1
+...
+---
+# Rewriting an instruction that directly follows a bundle.
+# CHECK-LABEL: name: after_bundle
+# CHECK:       BUNDLE
+# CHECK:       }
+# CHECK-NEXT:  $x8 = MOVZXi 8, 0
+# CHECK-NEXT:  $x2 = LDRXui $x0, 0
+# CHECK-NEXT:  $x0 = ADDXrs $x0, killed $x8, 0
+# CHECK-NEXT:  RET
+name: after_bundle
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0
+    BUNDLE implicit-def $x1, implicit $x0 {
+      $x1 = ORRXrs $xzr, $x0, 0
+    }
+    early-clobber $x0, $x2 = LDRXpost $x0, 8
+    RET undef $lr, implicit $x0, implicit $x1, implicit $x2
+...

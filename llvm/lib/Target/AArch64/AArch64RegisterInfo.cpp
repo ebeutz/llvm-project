@@ -17,6 +17,7 @@
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64SMEAttributes.h"
 #include "AArch64Subtarget.h"
+#include "AArch64TargetMachine.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64InstPrinter.h"
 #include "llvm/ADT/BitVector.h"
@@ -545,6 +546,15 @@ AArch64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   // Handle strictlyReservedRegs separately to avoid re-evaluating the assert,
   // which becomes considerably expensive when considering the _HI registers.
   Reserved |= getStrictlyReservedRegs(MF);
+
+  // Registers that the user's instruction restrictions forbid for every
+  // instruction must never be allocated. (The forbidden set already contains
+  // every overlapping register.)
+  if (const AArch64InstrRestrictions *R =
+          static_cast<const AArch64TargetMachine &>(MF.getTarget())
+              .getInstrRestrictions())
+    for (MCRegister Reg : R->getRegistersForbiddenEverywhere())
+      Reserved.set(Reg);
 
   return Reserved;
 }

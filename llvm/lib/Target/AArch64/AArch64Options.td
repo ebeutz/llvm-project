@@ -86,6 +86,10 @@ defm : ValueField<"aarch64-search-limit", "unsigned", "2048",
 defm : ValueField<"aarch64-tbz-offset-bits", "unsigned", "14",
   "Restrict range of TB[N]Z instructions (DEBUG)">;
 
+// AArch64InstrRestrictions.cpp
+defm : ValueField<"aarch64-instruction-restrictions", "StringRef", "",
+  "JSON file listing instructions, immediate values and registers that must not be emitted">;
+
 // AArch64ISelLowering.cpp
 defm : ValueField<"aarch64-br-merging-base-cost", "int", "2",
   "Cost threshold for merging multiple conditionals into one branch versus splitting into multiple branches: conditionals are merged when their instruction cost is below this limit and split above it. Set to -1 to never merge branches">;

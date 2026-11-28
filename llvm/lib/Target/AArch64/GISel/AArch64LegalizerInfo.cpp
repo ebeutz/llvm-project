@@ -13,6 +13,7 @@
 
 #include "AArch64LegalizerInfo.h"
 #include "AArch64Subtarget.h"
+#include "AArch64TargetMachine.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
 #include "llvm/CodeGen/GlobalISel/LegalizerHelper.h"
@@ -271,12 +272,42 @@ AArch64LegalizerInfo::AArch64LegalizerInfo(const AArch64Subtarget &ST)
 
   getActionDefinitionsBuilder(G_PTRMASK).legalFor({{p0, s64}});
 
-  getActionDefinitionsBuilder({G_SDIV, G_UDIV})
-      .legalFor({i32, i64})
-      .libcallFor({i128})
-      .clampScalar(0, s32, s64)
-      .widenScalarToNextPow2(0)
-      .scalarize(0);
+  const AArch64InstrRestrictions *Restrictions =
+      static_cast<const AArch64TargetMachine &>(
+          ST.getTargetLowering()->getTargetMachine())
+          .getInstrRestrictions();
+  auto IsDivForbidden = [&](unsigned DivOpc) {
+    return Restrictions && Restrictions->isForbidden(DivOpc);
+  };
+  if (!IsDivForbidden(AArch64::SDIVWr) && !IsDivForbidden(AArch64::SDIVXr) &&
+      !IsDivForbidden(AArch64::UDIVWr) && !IsDivForbidden(AArch64::UDIVXr)) {
+    getActionDefinitionsBuilder({G_SDIV, G_UDIV})
+        .legalFor({i32, i64})
+        .libcallFor({i128})
+        .clampScalar(0, s32, s64)
+        .widenScalarToNextPow2(0)
+        .scalarize(0);
+  } else {
+    // Divisions the user's instruction restrictions forbid become libcalls.
+    for (unsigned Opc : {G_SDIV, G_UDIV}) {
+      bool Signed = Opc == G_SDIV;
+      SmallVector<LLT, 2> Legal, Libcall = {i128};
+      for (auto [Ty, DivOpc] :
+           {std::pair(i32, Signed ? AArch64::SDIVWr : AArch64::UDIVWr),
+            std::pair(i64, Signed ? AArch64::SDIVXr : AArch64::UDIVXr)})
+        (IsDivForbidden(DivOpc) ? Libcall : Legal).push_back(Ty);
+      getActionDefinitionsBuilder(Opc)
+          .legalIf([=](const LegalityQuery &Query) {
+            return is_contained(Legal, Query.Types[0]);
+          })
+          .libcallIf([=](const LegalityQuery &Query) {
+            return is_contained(Libcall, Query.Types[0]);
+          })
+          .clampScalar(0, s32, s64)
+          .widenScalarToNextPow2(0)
+          .scalarize(0);
+    }
+  }
 
   getActionDefinitionsBuilder({G_SREM, G_UREM, G_SDIVREM, G_UDIVREM})
       .lowerFor({i8, i16, i32, i64, v2i32, v4i32, v2i64})

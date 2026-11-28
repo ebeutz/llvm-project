@@ -693,6 +693,21 @@ AArch64TargetLowering::AArch64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UREM, MVT::i32, Expand);
   setOperationAction(ISD::UREM, MVT::i64, Expand);
 
+  // If the user's instruction restrictions forbid the integer division
+  // instructions, divide using runtime library calls instead.
+  if (const AArch64InstrRestrictions *R =
+          static_cast<const AArch64TargetMachine &>(TM)
+              .getInstrRestrictions()) {
+    if (R->isForbidden(AArch64::SDIVWr))
+      setOperationAction(ISD::SDIV, MVT::i32, LibCall);
+    if (R->isForbidden(AArch64::SDIVXr))
+      setOperationAction(ISD::SDIV, MVT::i64, LibCall);
+    if (R->isForbidden(AArch64::UDIVWr))
+      setOperationAction(ISD::UDIV, MVT::i32, LibCall);
+    if (R->isForbidden(AArch64::UDIVXr))
+      setOperationAction(ISD::UDIV, MVT::i64, LibCall);
+  }
+
   // Custom lower Add/Sub/Mul with overflow.
   setOperationAction(ISD::SADDO, MVT::i32, Custom);
   setOperationAction(ISD::SADDO, MVT::i64, Custom);
@@ -3209,6 +3224,15 @@ bool AArch64TargetLowering::allowsMisalignedMemoryAccesses(
 FastISel *AArch64TargetLowering::createFastISel(
     FunctionLoweringInfo &funcInfo, const TargetLibraryInfo *libInfo,
     const LibcallLoweringInfo *libcallLowering) const {
+  // FastISel selects divisions without consulting the operation actions, so
+  // leave everything to SelectionDAG if the user's instruction restrictions
+  // forbid any of the division instructions.
+  if (const AArch64InstrRestrictions *R =
+          static_cast<const AArch64TargetMachine &>(getTargetMachine())
+              .getInstrRestrictions())
+    if (R->isForbidden(AArch64::SDIVWr) || R->isForbidden(AArch64::SDIVXr) ||
+        R->isForbidden(AArch64::UDIVWr) || R->isForbidden(AArch64::UDIVXr))
+      return nullptr;
   return AArch64::createFastISel(funcInfo, libInfo, libcallLowering);
 }
 
